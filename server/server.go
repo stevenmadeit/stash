@@ -64,7 +64,9 @@ func execute(line string, data *store.Store) string {
 		if value == "" {
 			return "ERR usage: SET key value\n"
 		}
-		data.Set(key, value)
+		if err := data.Set(key, value); err != nil {
+			return fmt.Sprintf("ERR storage: %v\n", err)
+		}
 		return "OK\n"
 
 	case "GET", "DEL":
@@ -80,7 +82,11 @@ func execute(line string, data *store.Store) string {
 			}
 			return "VALUE " + value + "\n"
 		}
-		if data.Delete(key) {
+		deleted, err := data.Delete(key)
+		if err != nil {
+			return fmt.Sprintf("ERR storage: %v\n", err)
+		}
+		if deleted {
 			return "DELETED\n"
 		}
 		return "NOT_FOUND\n"

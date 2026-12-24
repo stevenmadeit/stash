@@ -1,16 +1,24 @@
 # Stash
 
-Stash is a small, in-memory key-value server written with Go's standard library.
+Stash is a small key-value server written with Go's standard library. Its in-memory data is rebuilt from a write-ahead log when it starts.
 
 ## Run the server
 
 From this directory, start the server:
 
 ```powershell
-go run .
+go run . -wal stash.wal
 ```
 
-It listens on TCP port `6380`. Leave this terminal open.
+It listens on TCP port `6380`. Leave this terminal open. The `-wal` flag selects the log file path.
+
+By default, Stash writes each change to the WAL before updating memory, but does not force the operating system to flush it to stable storage. This is faster, but a power loss or system crash can lose recently acknowledged writes. To request a disk sync after every write, start it with:
+
+```powershell
+go run . -wal stash.wal -fsync
+```
+
+Syncing each write improves durability after an `OK` response, at the cost of slower writes. The filesystem and storage hardware still determine the exact durability guarantees.
 
 ## Run the test client
 
@@ -50,3 +58,5 @@ On supported Windows/amd64 setups, also run the race detector:
 ```powershell
 go test -race ./...
 ```
+
+The WAL uses length-prefixed binary records with a checksum, so values can safely contain spaces. On startup, Stash replays complete records in order and truncates an incomplete final record left by a crash.
