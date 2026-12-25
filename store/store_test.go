@@ -1,11 +1,14 @@
 package store
 
 import (
+	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestSetGetAndDelete(t *testing.T) {
@@ -51,6 +54,85 @@ func TestWALRecovery(t *testing.T) {
 	}
 }
 
+func TestLegacyWALRecovery(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.wal")
+	record := encodeLegacyRecord(opSet, "old", "value from old log")
+	if err := os.WriteFile(path, record, 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if got, ok := s.Get("old"); !ok || got != "value from old log" {
+		t.Fatalf("legacy Get() = %q, %t; want %q, true", got, ok, "value from old log")
+	}
+}
+
+func TestExpiryAndOverwriteWithTTL(t *testing.T) {
+	now := time.Date(2026, time.December, 24, 12, 0, 0, 0, time.UTC)
+	s := NewWithClock(func() time.Time { return now })
+
+	if err := s.SetWithTTL("key", "first", 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(3 * time.Second)
+	if err := s.SetWithTTL("key", "replacement", 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := s.Get("key"); !ok || got != "replacement" {
+		t.Fatalf("Get() after overwrite = %q, %t", got, ok)
+	}
+	if ttl, exists, hasExpiry := s.TTL("key"); !exists || !hasExpiry || ttl != 10*time.Second {
+		t.Fatalf("TTL() = %v, %t, %t; want 10s, true, true", ttl, exists, hasExpiry)
+	}
+
+	now = now.Add(10 * time.Second)
+	if _, ok := s.Get("key"); ok {
+		t.Fatal("Get() returned an expired key")
+	}
+	if ttl, exists, _ := s.TTL("key"); exists || ttl != 0 {
+		t.Fatalf("TTL() for expired key = %v, %t; want 0, false", ttl, exists)
+	}
+	if removed := s.PurgeExpired(); removed != 1 {
+		t.Fatalf("PurgeExpired() = %d; want 1", removed)
+	}
+}
+
+func TestExpirySurvivesRestartWithoutResettingCountdown(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "expiry.wal")
+	now := time.Date(2026, time.December, 24, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	s, err := OpenWithClock(path, false, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetWithTTL("short-lived", "value", 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	now = now.Add(4 * time.Second)
+	recovered, err := OpenWithClock(path, false, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ttl, exists, hasExpiry := recovered.TTL("short-lived"); !exists || !hasExpiry || ttl != 6*time.Second {
+		t.Fatalf("recovered TTL() = %v, %t, %t; want 6s, true, true", ttl, exists, hasExpiry)
+	}
+	now = now.Add(7 * time.Second)
+	if _, ok := recovered.Get("short-lived"); ok {
+		t.Fatal("Get() returned a key after its original expiry")
+	}
+	if err := recovered.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDeletedKeyStaysDeletedAfterRecovery(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "stash.wal")
 	s, err := Open(path, false)
@@ -75,6 +157,21 @@ func TestDeletedKeyStaysDeletedAfterRecovery(t *testing.T) {
 	if value, ok := recovered.Get("gone"); ok {
 		t.Fatalf("deleted key recovered as %q", value)
 	}
+}
+
+func encodeLegacyRecord(op byte, key, value string) []byte {
+	payloadLen := 1 + 4 + len(key) + 4 + len(value)
+	record := make([]byte, 4+payloadLen+4)
+	binary.BigEndian.PutUint32(record[:4], uint32(payloadLen))
+	payload := record[4 : 4+payloadLen]
+	payload[0] = op
+	binary.BigEndian.PutUint32(payload[1:5], uint32(len(key)))
+	copy(payload[5:], key)
+	valueLenAt := 5 + len(key)
+	binary.BigEndian.PutUint32(payload[valueLenAt:valueLenAt+4], uint32(len(value)))
+	copy(payload[valueLenAt+4:], value)
+	binary.BigEndian.PutUint32(record[4+payloadLen:], crc32.ChecksumIEEE(payload))
+	return record
 }
 
 func TestTruncatedLastRecordIsDiscardedAndLogCanContinue(t *testing.T) {

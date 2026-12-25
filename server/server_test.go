@@ -2,12 +2,15 @@ package server
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"stash/store"
 )
@@ -60,17 +63,61 @@ func TestProtocol(t *testing.T) {
 	}{
 		{"SET greeting hello from Stash", "OK\n"},
 		{"GET greeting", "VALUE hello from Stash\n"},
+		{"TTL greeting", "TTL -1\n"},
+		{"SETEX temporary 60 hello with spaces", "OK\n"},
+		{"EXPIRE temporary 30", "OK\n"},
 		{"GET absent", "NOT_FOUND\n"},
+		{"TTL absent", "TTL -2\n"},
 		{"DEL greeting", "DELETED\n"},
 		{"DEL greeting", "NOT_FOUND\n"},
 		{"GET", "ERR usage: GET key\n"},
 		{"SET only-key", "ERR usage: SET key value\n"},
 		{"BOGUS x", "ERR unknown command: BOGUS\n"},
 	}
+
 	for _, test := range tests {
 		if got := sendCommand(t, reader, conn, test.command); got != test.want {
 			t.Errorf("%q response = %q; want %q", test.command, got, test.want)
 		}
+	}
+	for _, command := range []struct {
+		line string
+		max  int64
+	}{
+		{"TTL temporary", 30},
+	} {
+		got := sendCommand(t, reader, conn, command.line)
+		seconds, err := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(got, "TTL ")), 10, 64)
+		if err != nil || seconds < 0 || seconds > command.max {
+			t.Errorf("%q response = %q; want TTL seconds in [0,%d]", command.line, got, command.max)
+		}
+	}
+}
+
+func TestServeContextClosesClients(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- ServeContext(ctx, listener, store.New())
+	}()
+	conn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ServeContext() = %v; want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ServeContext() did not stop after cancellation")
 	}
 }
 

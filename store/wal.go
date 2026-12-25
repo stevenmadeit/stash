@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"time"
 )
 
 const (
@@ -14,7 +15,7 @@ const (
 	maxRecordSize      = 16 * 1024 * 1024
 )
 
-func (s *Store) appendRecord(op byte, key, value string) error {
+func (s *Store) appendRecord(op byte, key, value string, expiresAt time.Time) error {
 	if s.wal == nil {
 		return nil
 	}
@@ -22,7 +23,7 @@ func (s *Store) appendRecord(op byte, key, value string) error {
 		return fmt.Errorf("WAL is unusable after an earlier write failure: %w", s.walErr)
 	}
 
-	record, err := encodeRecord(op, key, value)
+	record, err := encodeRecord(op, key, value, expiresAt)
 	if err != nil {
 		return err
 	}
@@ -59,9 +60,13 @@ func writeFull(w io.Writer, data []byte) error {
 	return nil
 }
 
-func encodeRecord(op byte, key, value string) ([]byte, error) {
+func encodeRecord(op byte, key, value string, expiry ...time.Time) ([]byte, error) {
+	expiresAt := time.Time{}
+	if len(expiry) > 0 {
+		expiresAt = expiry[0]
+	}
 	keyLen, valueLen := len(key), len(value)
-	payloadLen := 1 + 4 + keyLen + 4 + valueLen
+	payloadLen := 1 + 4 + keyLen + 4 + valueLen + 8
 	if keyLen == 0 || payloadLen > maxRecordSize || uint64(keyLen) > uint64(^uint32(0)) || uint64(valueLen) > uint64(^uint32(0)) {
 		return nil, fmt.Errorf("WAL record is invalid or too large")
 	}
@@ -78,6 +83,11 @@ func encodeRecord(op byte, key, value string) ([]byte, error) {
 	valueLenAt := 5 + keyLen
 	binary.BigEndian.PutUint32(payload[valueLenAt:valueLenAt+4], uint32(valueLen))
 	copy(payload[valueLenAt+4:], value)
+	expiryNanos := int64(0)
+	if !expiresAt.IsZero() {
+		expiryNanos = expiresAt.UnixNano()
+	}
+	binary.BigEndian.PutUint64(payload[valueLenAt+4+valueLen:], uint64(expiryNanos))
 	binary.BigEndian.PutUint32(record[4+payloadLen:], crc32.ChecksumIEEE(payload))
 	return record, nil
 }
@@ -117,11 +127,11 @@ func (s *Store) replay() error {
 		if crc32.ChecksumIEEE(payload) != checksum {
 			return fmt.Errorf("WAL checksum mismatch at %d", offset)
 		}
-		op, key, value, err := decodeRecord(payload)
+		op, key, value, expiresAt, err := decodeRecord(payload)
 		if err != nil {
 			return fmt.Errorf("invalid WAL record at %d: %w", offset, err)
 		}
-		s.apply(op, key, value)
+		s.apply(op, key, value, expiresAt)
 		offset += int64(4 + payloadLen + 4)
 	}
 	_, err := s.wal.Seek(offset, io.SeekStart)
@@ -141,31 +151,40 @@ func (s *Store) truncateWAL(offset int64) error {
 	return nil
 }
 
-func decodeRecord(payload []byte) (byte, string, string, error) {
+func decodeRecord(payload []byte) (byte, string, string, time.Time, error) {
 	if len(payload) < 9 {
-		return 0, "", "", fmt.Errorf("record is too short")
+		return 0, "", "", time.Time{}, fmt.Errorf("record is too short")
 	}
 	op := payload[0]
 	keyLen := uint64(binary.BigEndian.Uint32(payload[1:5]))
 	if keyLen == 0 || keyLen > uint64(len(payload)-9) {
-		return 0, "", "", fmt.Errorf("invalid key length")
+		return 0, "", "", time.Time{}, fmt.Errorf("invalid key length")
 	}
 	valueLenAt := 5 + int(keyLen)
 	valueLen := uint64(binary.BigEndian.Uint32(payload[valueLenAt : valueLenAt+4]))
-	if valueLen != uint64(len(payload)-valueLenAt-4) {
-		return 0, "", "", fmt.Errorf("invalid value length")
+	remaining := uint64(len(payload) - valueLenAt - 4)
+	if valueLen > remaining || remaining-valueLen != 0 && remaining-valueLen != 8 {
+		return 0, "", "", time.Time{}, fmt.Errorf("invalid value length")
 	}
 	key := string(payload[5:valueLenAt])
-	value := string(payload[valueLenAt+4:])
-	if op != opSet && op != opDelete || op == opDelete && valueLen != 0 {
-		return 0, "", "", fmt.Errorf("invalid operation")
+	valueEnd := valueLenAt + 4 + int(valueLen)
+	value := string(payload[valueLenAt+4 : valueEnd])
+	expiresAt := time.Time{}
+	if remaining-valueLen == 8 {
+		expiryNanos := int64(binary.BigEndian.Uint64(payload[valueEnd:]))
+		if expiryNanos != 0 {
+			expiresAt = time.Unix(0, expiryNanos)
+		}
 	}
-	return op, key, value, nil
+	if op != opSet && op != opDelete || op == opDelete && valueLen != 0 {
+		return 0, "", "", time.Time{}, fmt.Errorf("invalid operation")
+	}
+	return op, key, value, expiresAt, nil
 }
 
-func (s *Store) apply(op byte, key, value string) {
+func (s *Store) apply(op byte, key, value string, expiresAt time.Time) {
 	if op == opSet {
-		s.values[key] = value
+		s.values[key] = entry{value: value, expiresAt: expiresAt}
 	} else {
 		delete(s.values, key)
 	}

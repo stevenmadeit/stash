@@ -1,10 +1,14 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"log"
 	"net"
+	"os"
+	"os/signal"
+	"time"
 
 	"stash/server"
 	"stash/store"
@@ -28,6 +32,11 @@ func run() (runErr error) {
 	defer func() {
 		runErr = errors.Join(runErr, data.Close())
 	}()
+	stopCleaner, err := data.StartExpiryCleaner(time.Second)
+	if err != nil {
+		return err
+	}
+	defer stopCleaner()
 
 	listener, err := net.Listen("tcp", ":6380")
 	if err != nil {
@@ -36,7 +45,9 @@ func run() (runErr error) {
 	defer listener.Close()
 
 	log.Println("Stash listening on :6380")
-	if err := server.Serve(listener, data); err != nil && !errors.Is(err, net.ErrClosed) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	if err := server.ServeContext(ctx, listener, data); err != nil && !errors.Is(err, net.ErrClosed) {
 		return err
 	}
 	return nil

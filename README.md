@@ -41,8 +41,11 @@ The client prints one response per command. Press Ctrl+Z, then Enter, to end inp
 ## Protocol
 
 - `SET key value` stores the value; values may contain spaces. Response: `OK`.
+- `SETEX key seconds value` stores a value with a relative TTL in seconds. The distinct `SETEX` command keeps the TTL syntax unambiguous when the value contains spaces.
 - `GET key` returns `VALUE value` or `NOT_FOUND`.
 - `DEL key` returns `DELETED` or `NOT_FOUND`.
+- `EXPIRE key seconds` sets or replaces a key's TTL. A non-positive TTL expires it immediately.
+- `TTL key` returns remaining whole seconds, `TTL -1` for a key without an expiry, or `TTL -2` for a missing or expired key.
 - Invalid or unknown commands return an `ERR` response.
 
 ## Tests
@@ -59,4 +62,4 @@ On supported Windows/amd64 setups, also run the race detector:
 go test -race ./...
 ```
 
-The WAL uses length-prefixed binary records with a checksum, so values can safely contain spaces. On startup, Stash replays complete records in order and truncates an incomplete final record left by a crash.
+The WAL uses length-prefixed binary records with a checksum, so values can safely contain spaces. New records include the absolute expiry timestamp; old records without one still load as keys without expiry. On startup, Stash replays complete records in order and truncates an incomplete final record left by a crash. `GET` and `TTL` check expiry immediately, and a background cleaner removes expired entries periodically. Press Ctrl+C to stop the server cleanly.
