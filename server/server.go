@@ -155,6 +155,15 @@ func execute(line string, data *store.Store) string {
 		}
 		return "NOT_FOUND\n"
 
+	case "COMPACT":
+		if strings.TrimSpace(rest) != "" {
+			return "ERR usage: COMPACT\n"
+		}
+		if _, _, err := data.Compact(); err != nil {
+			return fmt.Sprintf("ERR storage: %v\n", err)
+		}
+		return "OK\n"
+
 	case "GET", "DEL", "TTL":
 		args := strings.Fields(rest)
 		if len(args) != 1 {

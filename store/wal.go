@@ -16,11 +16,14 @@ const (
 )
 
 func (s *Store) appendRecord(op byte, key, value string, expiresAt time.Time) error {
-	if s.wal == nil {
+	if !s.walEnabled {
 		return nil
 	}
 	if s.walErr != nil {
 		return fmt.Errorf("WAL is unusable after an earlier write failure: %w", s.walErr)
+	}
+	if s.wal == nil {
+		return fmt.Errorf("WAL is closed")
 	}
 
 	record, err := encodeRecord(op, key, value, expiresAt)

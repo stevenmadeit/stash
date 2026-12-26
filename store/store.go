@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"sync"
 	"time"
@@ -13,12 +14,16 @@ type entry struct {
 }
 
 type Store struct {
-	mu         sync.RWMutex
-	values     map[string]entry
-	wal        *os.File
-	syncWrites bool
-	walErr     error
-	now        func() time.Time
+	mu               sync.RWMutex
+	values           map[string]entry
+	wal              *os.File
+	path             string
+	walEnabled       bool
+	syncWrites       bool
+	walErr           error
+	now              func() time.Time
+	compactThreshold int64
+	compactNextAt    int64
 }
 
 func New() *Store {
@@ -45,6 +50,8 @@ func OpenWithClock(path string, syncWrites bool, now func() time.Time) (*Store, 
 
 	s := NewWithClock(now)
 	s.wal = file
+	s.path = path
+	s.walEnabled = true
 	s.syncWrites = syncWrites
 	if err := s.replay(); err != nil {
 		_ = file.Close()
@@ -74,6 +81,7 @@ func (s *Store) setLocked(key, value string, expiresAt time.Time) error {
 		return err
 	}
 	s.values[key] = entry{value: value, expiresAt: expiresAt}
+	s.maybeCompactLocked()
 	return nil
 }
 
@@ -109,6 +117,7 @@ func (s *Store) expireLocked(key string, expiresAt time.Time) (bool, error) {
 	}
 	item.expiresAt = expiresAt
 	s.values[key] = item
+	s.maybeCompactLocked()
 	return true, nil
 }
 
@@ -140,6 +149,36 @@ func (s *Store) PurgeExpired() int {
 		}
 	}
 	return removed
+}
+
+func (s *Store) SetCompactionThreshold(bytes int64) error {
+	if bytes < 0 {
+		return fmt.Errorf("compaction threshold cannot be negative")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.compactThreshold = bytes
+	s.compactNextAt = bytes
+	s.maybeCompactLocked()
+	return nil
+}
+
+func (s *Store) maybeCompactLocked() {
+	if s.compactThreshold <= 0 || s.wal == nil {
+		return
+	}
+	info, err := s.wal.Stat()
+	if err != nil {
+		log.Printf("check WAL size for automatic compaction: %v", err)
+		return
+	}
+	if info.Size() >= s.compactThreshold && info.Size() >= s.compactNextAt {
+		before := info.Size()
+		if _, _, err := s.compactLocked(); err != nil {
+			log.Printf("automatic WAL compaction failed: %v", err)
+		}
+		s.scheduleNextCompaction(before)
+	}
 }
 
 func (s *Store) StartExpiryCleaner(interval time.Duration) (func(), error) {
@@ -176,6 +215,7 @@ func (s *Store) Delete(key string) (bool, error) {
 		return false, err
 	}
 	delete(s.values, key)
+	s.maybeCompactLocked()
 	return ok, nil
 }
 

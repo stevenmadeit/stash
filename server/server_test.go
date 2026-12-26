@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,14 +23,21 @@ func startTestServer(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	data, err := store.Open(filepath.Join(t.TempDir(), "server.wal"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan error, 1)
 	go func() {
-		done <- Serve(listener, store.New())
+		done <- Serve(listener, data)
 	}()
 	t.Cleanup(func() {
 		_ = listener.Close()
 		if err := <-done; !errors.Is(err, net.ErrClosed) {
 			t.Errorf("Serve() returned %v; want net.ErrClosed", err)
+		}
+		if err := data.Close(); err != nil {
+			t.Errorf("close test store: %v", err)
 		}
 	})
 	return listener.Addr().String()
@@ -66,6 +74,8 @@ func TestProtocol(t *testing.T) {
 		{"TTL greeting", "TTL -1\n"},
 		{"SETEX temporary 60 hello with spaces", "OK\n"},
 		{"EXPIRE temporary 30", "OK\n"},
+		{"COMPACT", "OK\n"},
+		{"COMPACT extra", "ERR usage: COMPACT\n"},
 		{"GET absent", "NOT_FOUND\n"},
 		{"TTL absent", "TTL -2\n"},
 		{"DEL greeting", "DELETED\n"},

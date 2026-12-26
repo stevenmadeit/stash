@@ -6,6 +6,7 @@ import (
 	"hash/crc32"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -130,6 +131,234 @@ func TestExpirySurvivesRestartWithoutResettingCountdown(t *testing.T) {
 	}
 	if err := recovered.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCompactionKeepsLiveDataAndDropsDeletedAndExpiredKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "compact.wal")
+	now := time.Date(2026, time.December, 25, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	s, err := OpenWithClock(path, false, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetWithTTL("keep", "value that survives", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Set("deleted", "discard me"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Delete("deleted"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetWithTTL("expired", "also discard me", time.Second); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(2 * time.Second)
+
+	before, after, err := s.Compact()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("WAL size before compaction: %d bytes; after: %d bytes", before, after)
+	if after >= before {
+		t.Fatalf("compaction size = %d bytes; want smaller than %d", after, before)
+	}
+	if got, ok := s.Get("keep"); !ok || got != "value that survives" {
+		t.Fatalf("live key after compaction = %q, %t", got, ok)
+	}
+	for _, key := range []string{"deleted", "expired"} {
+		if _, ok := s.Get(key); ok {
+			t.Errorf("%q remains after compaction", key)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	recovered, err := OpenWithClock(path, false, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recovered.Close()
+	if got, ok := recovered.Get("keep"); !ok || got != "value that survives" {
+		t.Fatalf("live key after restart = %q, %t", got, ok)
+	}
+	if ttl, exists, hasExpiry := recovered.TTL("keep"); !exists || !hasExpiry || ttl != time.Hour-time.Second*2 {
+		t.Fatalf("TTL after restart = %v, %t, %t", ttl, exists, hasExpiry)
+	}
+	if _, ok := recovered.Get("deleted"); ok {
+		t.Fatal("deleted key returned after restart")
+	}
+	if _, ok := recovered.Get("expired"); ok {
+		t.Fatal("expired key returned after restart")
+	}
+}
+
+func TestCompactionIgnoresLeftoverTemporaryFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "stash.wal")
+	s, err := Open(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Set("key", "value"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".compact.tmp", []byte("crash debris"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	recovered, err := Open(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := recovered.Get("key"); !ok || got != "value" {
+		t.Fatalf("startup with leftover temp file returned %q, %t", got, ok)
+	}
+	if _, _, err := recovered.Compact(); err != nil {
+		t.Fatal(err)
+	}
+	if err := recovered.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path + ".compact.tmp"); !os.IsNotExist(err) {
+		t.Fatalf("temporary file still exists after successful compaction: %v", err)
+	}
+}
+
+func TestFailedCompactionLeavesOldWALIntact(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "stash.wal")
+	s, err := Open(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Set("safe", "still here"); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path+".compact.tmp", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Compact(); err == nil {
+		t.Fatal("Compact() succeeded when temporary path was a directory")
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Size() != before.Size() {
+		t.Fatalf("old WAL size changed after failed compaction: %d -> %d", before.Size(), after.Size())
+	}
+	if got, ok := s.Get("safe"); !ok || got != "still here" {
+		t.Fatalf("live value after failed compaction = %q, %t", got, ok)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := Open(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recovered.Close()
+	if got, ok := recovered.Get("safe"); !ok || got != "still here" {
+		t.Fatalf("old WAL recovery after failure = %q, %t", got, ok)
+	}
+}
+
+func TestConcurrentWritesSurviveCompaction(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "concurrent.wal")
+	s, err := Open(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const workers = 12
+	start := make(chan struct{})
+	errs := make(chan error, workers+1)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			key := fmt.Sprintf("key-%d", i)
+			for j := 0; j < 80; j++ {
+				if err := s.Set(key, fmt.Sprintf("value-%d", j)); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 8; i++ {
+			if _, _, err := s.Compact(); err != nil {
+				errs <- err
+				return
+			}
+		}
+	}()
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+
+	want := make(map[string]string, workers)
+	for i := 0; i < workers; i++ {
+		key := fmt.Sprintf("key-%d", i)
+		want[key], _ = s.Get(key)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := Open(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recovered.Close()
+	for key, value := range want {
+		if got, ok := recovered.Get(key); !ok || got != value {
+			t.Errorf("recovered %q = %q, %t; want %q", key, got, ok, value)
+		}
+	}
+}
+
+func TestAutomaticCompactionDoesNotRepeatForLargeLiveData(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "automatic.wal")
+	s, err := Open(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.SetCompactionThreshold(1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Set("large", strings.Repeat("x", 4096)); err != nil {
+		t.Fatal(err)
+	}
+	compactedSize, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Set("small", "value"); err != nil {
+		t.Fatal(err)
+	}
+	appendedSize, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if appendedSize.Size() <= compactedSize.Size() {
+		t.Fatalf("WAL did not append after compaction: %d -> %d", compactedSize.Size(), appendedSize.Size())
 	}
 }
 

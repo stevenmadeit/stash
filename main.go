@@ -23,6 +23,7 @@ func main() {
 func run() (runErr error) {
 	walPath := flag.String("wal", "stash.wal", "path to the write-ahead log")
 	syncWrites := flag.Bool("fsync", false, "sync each WAL write to stable storage")
+	compactSize := flag.Int64("compact-size", 10*1024*1024, "automatically compact the WAL at this size in bytes; 0 disables")
 	flag.Parse()
 
 	data, err := store.Open(*walPath, *syncWrites)
@@ -32,6 +33,9 @@ func run() (runErr error) {
 	defer func() {
 		runErr = errors.Join(runErr, data.Close())
 	}()
+	if err := data.SetCompactionThreshold(*compactSize); err != nil {
+		return err
+	}
 	stopCleaner, err := data.StartExpiryCleaner(time.Second)
 	if err != nil {
 		return err
